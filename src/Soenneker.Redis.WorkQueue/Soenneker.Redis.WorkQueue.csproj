@@ -46,6 +46,6 @@
     </ItemGroup>
 
     <ItemGroup>
-        <PackageReference Include="Soenneker.Redis.Semaphores" Version="11.0.170" />
+        <PackageReference Include="Soenneker.Redis.Semaphores" Version="11.0.171" />
     </ItemGroup>
 </Project>
