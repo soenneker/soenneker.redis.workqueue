@@ -23,8 +23,8 @@ public sealed class RedisWorkQueue<T> : IRedisWorkQueue<T> where T : class
 {
     [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "The reflection entry points are annotated; context overloads use generated metadata.")]
     [UnconditionalSuppressMessage("AOT", "IL3050", Justification = "The reflection entry points are annotated; context overloads use generated metadata.")]
-    private static string? SerializePayload<TPayload>(TPayload payload, JsonSerializerContext? jsonContext) =>
-        jsonContext is null ? JsonUtil.Serialize(payload!) : JsonUtil.Serialize(payload, GetJsonTypeInfo<TPayload>(jsonContext));
+    private static byte[] SerializePayload<TPayload>(TPayload payload, JsonSerializerContext? jsonContext) =>
+        jsonContext is null ? JsonUtil.SerializeToUtf8Bytes(payload!) : JsonUtil.SerializeToUtf8Bytes(payload, GetJsonTypeInfo<TPayload>(jsonContext));
 
     [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "The reflection entry points are annotated; context overloads use generated metadata.")]
     [UnconditionalSuppressMessage("AOT", "IL3050", Justification = "The reflection entry points are annotated; context overloads use generated metadata.")]
@@ -106,7 +106,7 @@ public sealed class RedisWorkQueue<T> : IRedisWorkQueue<T> where T : class
 
         DateTimeOffset now = DateTimeOffset.UtcNow;
         bool scheduled = item.AvailableAt is { } availableAt && availableAt > now;
-        string serialized = SerializePayload(item, jsonContext)!;
+        byte[] serialized = SerializePayload(item, jsonContext);
         string partitionQueueKey = GetPartitionQueueKey(item.PartitionKey);
 
         bool added = await _redis.ExecuteTransaction(transaction =>
@@ -329,7 +329,7 @@ public sealed class RedisWorkQueue<T> : IRedisWorkQueue<T> where T : class
             Attempt = claim.Attempt,
             DeadLetteredAt = DateTimeOffset.UtcNow
         };
-        string serialized = SerializePayload(deadLetter, jsonContext)!;
+        byte[] serialized = SerializePayload(deadLetter, jsonContext);
 
         bool moved = await _redis.ExecuteTransaction(transaction =>
         {
@@ -407,7 +407,7 @@ public sealed class RedisWorkQueue<T> : IRedisWorkQueue<T> where T : class
             return false;
 
         RedisWorkQueueItem<T> item = deadLetter.Item;
-        string serializedItem = SerializePayload(item, jsonContext)!;
+        byte[] serializedItem = SerializePayload(item, jsonContext);
 
         bool moved = await _redis.ExecuteTransaction(transaction =>
         {
@@ -548,7 +548,7 @@ public sealed class RedisWorkQueue<T> : IRedisWorkQueue<T> where T : class
             },
             DeadLetteredAt = DateTimeOffset.UtcNow
         };
-        string serializedDeadLetter = SerializePayload(deadLetter, jsonContext)!;
+        byte[] serializedDeadLetter = SerializePayload(deadLetter, jsonContext);
 
         bool moved = await _redis.ExecuteTransaction(transaction =>
         {
@@ -577,7 +577,7 @@ public sealed class RedisWorkQueue<T> : IRedisWorkQueue<T> where T : class
             Attempt = attempt,
             DeadLetteredAt = DateTimeOffset.UtcNow
         };
-        string serialized = SerializePayload(deadLetter, jsonContext)!;
+        byte[] serialized = SerializePayload(deadLetter, jsonContext);
 
         return await _redis.ExecuteTransaction(transaction =>
         {
