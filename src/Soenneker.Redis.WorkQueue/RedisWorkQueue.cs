@@ -44,6 +44,7 @@ public sealed class RedisWorkQueue<T> : IRedisWorkQueue<T> where T : class
     private readonly string _prefix;
     private readonly string _initialQueueName;
     private readonly string _queueTag;
+    private readonly string _maintenanceSemaphoreName;
     private readonly string _itemsKey;
     private readonly string _partitionsKey;
     private readonly string _readyPartitionsKey;
@@ -68,6 +69,7 @@ public sealed class RedisWorkQueue<T> : IRedisWorkQueue<T> where T : class
 
         _initialQueueName = options.QueueName;
         _queueTag = _sha256.Hash(_initialQueueName)[..24];
+        _maintenanceSemaphoreName = string.Concat("workqueue:", _queueTag, ":maintenance");
         _prefix = $"workqueue:{{{_queueTag}}}";
         _itemsKey = $"{_prefix}:items";
         _partitionsKey = $"{_prefix}:partitions";
@@ -611,8 +613,9 @@ public sealed class RedisWorkQueue<T> : IRedisWorkQueue<T> where T : class
 
         var promoted = 0;
 
-        foreach (string itemId in due)
+        for (int i = 0, count = due.Count; i < count; i++)
         {
+            string itemId = due[i];
             double? score = await _redis.GetSortedSetScore(_scheduledKey, itemId, cancellationToken).NoSync();
             string? partitionKey = await _redis.GetHash(_partitionsKey, itemId, cancellationToken).NoSync();
 
@@ -646,8 +649,9 @@ public sealed class RedisWorkQueue<T> : IRedisWorkQueue<T> where T : class
 
         var recovered = 0;
 
-        foreach (string itemId in expired)
+        for (int i = 0, count = expired.Count; i < count; i++)
         {
+            string itemId = expired[i];
             double? score = await _redis.GetSortedSetScore(_leasesKey, itemId, cancellationToken).NoSync();
             string? partitionKey = await _redis.GetHash(_partitionsKey, itemId, cancellationToken).NoSync();
 
@@ -681,8 +685,9 @@ public sealed class RedisWorkQueue<T> : IRedisWorkQueue<T> where T : class
 
         var repaired = 0;
 
-        foreach (string partition in partitions)
+        for (int i = 0, count = partitions.Count; i < count; i++)
         {
+            string partition = partitions[i];
             if (await EnsurePartitionReadyIfNeeded(partition, GetPartitionQueueKey(partition), cancellationToken).NoSync())
                 repaired++;
         }
@@ -701,8 +706,9 @@ public sealed class RedisWorkQueue<T> : IRedisWorkQueue<T> where T : class
 
         var removed = 0;
 
-        foreach (string itemId in expired)
+        for (int i = 0, count = expired.Count; i < count; i++)
         {
+            string itemId = expired[i];
             if (await _redis.RemoveSortedSetValue(_completedKey, itemId, cancellationToken).NoSync())
                 removed++;
         }
@@ -753,7 +759,11 @@ public sealed class RedisWorkQueue<T> : IRedisWorkQueue<T> where T : class
 
     private string GetSemaphoreName(string partitionHash) => string.Concat("workqueue:", GetQueueTag(), ":", partitionHash.AsSpan(0, 24));
 
-    private string GetMaintenanceSemaphoreName() => string.Concat("workqueue:", GetQueueTag(), ":maintenance");
+    private string GetMaintenanceSemaphoreName()
+    {
+        string tag = GetQueueTag();
+        return ReferenceEquals(tag, _queueTag) ? _maintenanceSemaphoreName : string.Concat("workqueue:", tag, ":maintenance");
+    }
 
     private static double ToScore(DateTimeOffset value) => value.ToUnixTimeMilliseconds();
 
