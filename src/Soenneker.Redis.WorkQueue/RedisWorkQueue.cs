@@ -42,6 +42,8 @@ public sealed class RedisWorkQueue<T> : IRedisWorkQueue<T> where T : class
     private readonly ILogger<RedisWorkQueue<T>> _logger;
     private readonly RedisWorkQueueOptions _options;
     private readonly string _prefix;
+    private readonly string _initialQueueName;
+    private readonly string _queueTag;
     private readonly string _itemsKey;
     private readonly string _partitionsKey;
     private readonly string _readyPartitionsKey;
@@ -64,8 +66,9 @@ public sealed class RedisWorkQueue<T> : IRedisWorkQueue<T> where T : class
         _options = Validate(options);
         _renewalInterval = options.ClaimRenewalInterval ?? TimeSpan.FromTicks(options.ClaimLeaseDuration.Ticks / 3);
 
-        string queueTag = _sha256.Hash(options.QueueName)[..24];
-        _prefix = $"workqueue:{{{queueTag}}}";
+        _initialQueueName = options.QueueName;
+        _queueTag = _sha256.Hash(_initialQueueName)[..24];
+        _prefix = $"workqueue:{{{_queueTag}}}";
         _itemsKey = $"{_prefix}:items";
         _partitionsKey = $"{_prefix}:partitions";
         _readyPartitionsKey = $"{_prefix}:ready-partitions";
@@ -157,7 +160,8 @@ public sealed class RedisWorkQueue<T> : IRedisWorkQueue<T> where T : class
             if (partitionKey is null)
                 return null;
 
-            RedisSemaphoreHandle? permit = await _semaphore.TryAcquire(GetSemaphoreName(partitionKey),
+            string partitionHash = _sha256.Hash(partitionKey);
+            RedisSemaphoreHandle? permit = await _semaphore.TryAcquire(GetSemaphoreName(partitionHash),
                 _options.MaxConcurrentItemsPerPartition, _semaphoreOptions, cancellationToken).NoSync();
 
             if (permit is null)
@@ -166,7 +170,7 @@ public sealed class RedisWorkQueue<T> : IRedisWorkQueue<T> where T : class
                 continue;
             }
 
-            RedisWorkQueueClaim<T>? claim = await TryClaimFromPartition(partitionKey, ownerId, permit, jsonContext, cancellationToken).NoSync();
+            RedisWorkQueueClaim<T>? claim = await TryClaimFromPartition(partitionKey, BuildPartitionQueueKey(partitionHash), ownerId, permit, jsonContext, cancellationToken).NoSync();
 
             if (claim is not null)
                 return claim;
@@ -453,10 +457,9 @@ public sealed class RedisWorkQueue<T> : IRedisWorkQueue<T> where T : class
         }
     }
 
-    private async ValueTask<RedisWorkQueueClaim<T>?> TryClaimFromPartition(string partitionKey, string ownerId,
+    private async ValueTask<RedisWorkQueueClaim<T>?> TryClaimFromPartition(string partitionKey, string partitionQueueKey, string ownerId,
         RedisSemaphoreHandle permit, JsonSerializerContext? jsonContext, CancellationToken cancellationToken)
     {
-        string partitionQueueKey = GetPartitionQueueKey(partitionKey);
         string? itemId = await _redis.GetListValue(partitionQueueKey, 0, cancellationToken).NoSync();
 
         if (itemId is null)
@@ -505,7 +508,7 @@ public sealed class RedisWorkQueue<T> : IRedisWorkQueue<T> where T : class
             return null;
 
         int attempt = checked((int) await attemptTask!.NoSync());
-        await EnsurePartitionReadyIfNeeded(partitionKey, cancellationToken).NoSync();
+        await EnsurePartitionReadyIfNeeded(partitionKey, partitionQueueKey, cancellationToken).NoSync();
 
         if (_options.MaximumAttempts is { } maximumAttempts && attempt > maximumAttempts)
         {
@@ -562,7 +565,7 @@ public sealed class RedisWorkQueue<T> : IRedisWorkQueue<T> where T : class
         }, cancellationToken).NoSync();
 
         if (moved)
-            await EnsurePartitionReadyIfNeeded(partitionKey, cancellationToken).NoSync();
+            await EnsurePartitionReadyIfNeeded(partitionKey, partitionQueueKey, cancellationToken).NoSync();
     }
 
     private async ValueTask<bool> MoveOwnedItemToDeadLetter(RedisWorkQueueItem<T> item, string itemId, string claimToken, int attempt,
@@ -680,7 +683,7 @@ public sealed class RedisWorkQueue<T> : IRedisWorkQueue<T> where T : class
 
         foreach (string partition in partitions)
         {
-            if (await EnsurePartitionReadyIfNeeded(partition, cancellationToken).NoSync())
+            if (await EnsurePartitionReadyIfNeeded(partition, GetPartitionQueueKey(partition), cancellationToken).NoSync())
                 repaired++;
         }
 
@@ -724,9 +727,9 @@ public sealed class RedisWorkQueue<T> : IRedisWorkQueue<T> where T : class
         return popped ? partitionKey : null;
     }
 
-    private async ValueTask<bool> EnsurePartitionReadyIfNeeded(string partitionKey, CancellationToken cancellationToken)
+    private async ValueTask<bool> EnsurePartitionReadyIfNeeded(string partitionKey, string partitionQueueKey, CancellationToken cancellationToken)
     {
-        long length = await _redis.GetListLength(GetPartitionQueueKey(partitionKey), cancellationToken).NoSync() ?? 0;
+        long length = await _redis.GetListLength(partitionQueueKey, cancellationToken).NoSync() ?? 0;
         return length > 0 && await EnsurePartitionReady(partitionKey, cancellationToken).NoSync();
     }
 
@@ -738,13 +741,19 @@ public sealed class RedisWorkQueue<T> : IRedisWorkQueue<T> where T : class
             _ = transaction.ListRightPushAsync(_readyPartitionsKey, partitionKey);
         }, cancellationToken);
 
-    private string GetPartitionQueueKey(string partitionKey) => $"{_prefix}:partition:{Hash(partitionKey)}";
+    private string GetPartitionQueueKey(string partitionKey) => BuildPartitionQueueKey(_sha256.Hash(partitionKey));
 
-    private string GetSemaphoreName(string partitionKey) => $"workqueue:{Hash(_options.QueueName)}:{Hash(partitionKey)}";
+    private string BuildPartitionQueueKey(string partitionHash) => string.Concat(_prefix, ":partition:", partitionHash.AsSpan(0, 24));
 
-    private string GetMaintenanceSemaphoreName() => $"workqueue:{Hash(_options.QueueName)}:maintenance";
+    private string GetQueueTag()
+    {
+        string name = _options.QueueName;
+        return name == _initialQueueName ? _queueTag : _sha256.Hash(name)[..24];
+    }
 
-    private static string Hash(string value) => _sha256.Hash(value)[..24];
+    private string GetSemaphoreName(string partitionHash) => string.Concat("workqueue:", GetQueueTag(), ":", partitionHash.AsSpan(0, 24));
+
+    private string GetMaintenanceSemaphoreName() => string.Concat("workqueue:", GetQueueTag(), ":maintenance");
 
     private static double ToScore(DateTimeOffset value) => value.ToUnixTimeMilliseconds();
 
